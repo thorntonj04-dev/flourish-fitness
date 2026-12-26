@@ -356,6 +356,11 @@ export default function WorkoutHistory({ user }) {
                                       <div className="font-bold text-gray-900 dark:text-[#d8e7de] text-sm leading-snug">
                                         {exData.exerciseName}
                                       </div>
+                                      {(exData.swappedFrom || exData.addedMidWorkout) && (
+                                        <div className="text-[11px] text-emerald-600 dark:text-emerald-400/80 font-medium mt-0.5">
+                                          {exData.swappedFrom ? `Δ Pivoted from ${exData.swappedFrom}` : '+ Added mid-workout'}
+                                        </div>
+                                      )}
                                       <span className={`inline-block text-[10px] font-black uppercase tracking-wide px-1.5 py-0.5 rounded-full mt-1 ${sc.chip}`}>
                                         {sc.label}
                                       </span>
