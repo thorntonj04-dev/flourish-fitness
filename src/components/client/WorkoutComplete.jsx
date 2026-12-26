@@ -156,10 +156,10 @@ export default function WorkoutComplete({ workout, onClose, userId, sessionId, s
       if (ex.useDuration) {
         const mins = ex.durationMinutes > 0 ? `${ex.durationMinutes}m ` : '';
         const durStr = `${mins}${ex.durationSeconds}s`.trim();
-        return { name: ex.name, sets: completedSets.map(s => s.weight > 0 ? `${s.weight}×${durStr}` : durStr), timed: true };
+        return { name: ex.name, tag: ex.swappedFrom ? `Δ from ${ex.swappedFrom}` : ex.addedMidWorkout ? '+ Added' : null, sets: completedSets.map(s => s.weight > 0 ? `${s.weight}×${durStr}` : durStr), timed: true };
       }
       totalVolume += exerciseVolume(data);
-      return { name: ex.name, sets: completedSets.map(s => `${s.weight}×${s.reps}`) };
+      return { name: ex.name, tag: ex.swappedFrom ? `Δ from ${ex.swappedFrom}` : ex.addedMidWorkout ? '+ Added' : null, sets: completedSets.map(s => `${s.weight}×${s.reps}`) };
     };
 
     const sectionMeta = {
@@ -210,7 +210,7 @@ export default function WorkoutComplete({ workout, onClose, userId, sessionId, s
         setsStr = completedSets.map(s => `${s.weight}×${s.reps}`).join(' | ');
         totalVolume += exerciseVolume(data);
       }
-      lines.push(`  ${ex.name}: ${setsStr}`);
+      lines.push(`  ${ex.name}${ex.swappedFrom ? ` (pivoted from ${ex.swappedFrom})` : ex.addedMidWorkout ? ' (added)' : ''}: ${setsStr}`);
     };
 
     if (hasSections) {
@@ -402,7 +402,10 @@ export default function WorkoutComplete({ workout, onClose, userId, sessionId, s
                       <div className="space-y-3">
                         {section.exercises.map((ex, i) => (
                           <div key={i}>
-                            <div className="text-sm font-bold text-gray-800 dark:text-[#d8e7de] mb-1.5">{ex.name}</div>
+                            <div className="text-sm font-bold text-gray-800 dark:text-[#d8e7de] mb-1.5">
+                              {ex.name}
+                              {ex.tag && <span className="ml-2 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400/80 bg-emerald-50 dark:bg-emerald-900/20 px-1.5 py-0.5 rounded-full align-middle">{ex.tag}</span>}
+                            </div>
                             <div className="flex flex-wrap gap-1.5">
                               {ex.sets.map((setStr, si) => (
                                 <span key={si} className="text-xs bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/50 px-2.5 py-1 rounded-full font-semibold tabular-nums">

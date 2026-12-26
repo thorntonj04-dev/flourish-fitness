@@ -1,13 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Check, X, Trophy, Clock, Plus, Minus, Play, Settings, Timer, Pause } from 'lucide-react';
+import { Check, X, Trophy, Clock, Plus, Minus, Play, Settings, Timer, Pause, Triangle } from 'lucide-react';
 import { ref as dbRef, get, set, push, update } from 'firebase/database';
 import { db } from '../../firebase';
 import WorkoutComplete from './WorkoutComplete';
 import RestTimerOverlay from './RestTimerOverlay';
-import { isPerSide } from '../../utils/volume';
+import { isPerSide, guessPerSide } from '../../utils/volume';
 import { loadWorkoutSchedule, missedScheduledDay } from '../../utils/streak';
 import { getExerciseVideo } from '../../data/exerciseVideos';
 import ExerciseVideoModal from '../shared/ExerciseVideoModal';
+import ExercisePickerModal from '../workout/ExercisePickerModal';
 
 export default function FormWorkoutSession({ workout, userId, onExit, previewMode = false, resumeSessionId = null }) {
   const [exercises, setExercises] = useState([]);
@@ -26,6 +27,7 @@ export default function FormWorkoutSession({ workout, userId, onExit, previewMod
   const [removeExerciseConfirm, setRemoveExerciseConfirm] = useState(null);
   const [restDefaultSecs, setRestDefaultSecs] = useState(30);
   const [showCogMenu, setShowCogMenu] = useState(false);
+  const [pickerMode, setPickerMode] = useState(null); // 'swap' | 'add' | null
 
   useEffect(() => {
     initializeWorkout();
@@ -49,11 +51,34 @@ export default function FormWorkoutSession({ workout, userId, onExit, previewMod
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', flush);
     };
-  }, [sessionData, currentExIdx, sessionId]);
+  }, [sessionData, exercises, currentExIdx, sessionId]);
 
   const parseRepTarget = (reps) => {
     if (typeof reps === 'string' && reps.includes('-')) return parseInt(reps.split('-')[0]) || 10;
     return parseInt(reps) || 10;
+  };
+
+  // One exercise's logged data. Firebase rejects undefined, so optional keys are only set when present.
+  const buildSessionEntry = (ex, startWeight) => {
+    const entry = {
+      exerciseName: ex.name,
+      muscleGroup: ex.muscleGroup || null,
+      section: ex.section || 'work',
+      useDuration: ex.useDuration || false,
+      perSide: isPerSide(ex),
+      durationMinutes: ex.durationMinutes || 0,
+      durationSeconds: ex.durationSeconds || 30,
+      sets: Array(ex.sets || 1).fill(null).map((_, i) => ({
+        setNumber: i + 1,
+        weight: startWeight ?? (ex.recommendedWeight || 0),
+        reps: ex.useDuration ? 0 : parseRepTarget(ex.reps),
+        completed: false,
+        timestamp: null,
+      })),
+    };
+    if (ex.swappedFrom) entry.swappedFrom = ex.swappedFrom;
+    if (ex.addedMidWorkout) entry.addedMidWorkout = true;
+    return entry;
   };
 
   const findNextIncompleteExercise = (afterIdx) =>
@@ -112,21 +137,7 @@ export default function FormWorkoutSession({ workout, userId, onExit, previewMod
 
     const initialData = {};
     exerciseList.forEach((ex, idx) => {
-      initialData[idx] = {
-        exerciseName: ex.name,
-        muscleGroup: ex.muscleGroup || null,
-        useDuration: ex.useDuration || false,
-        perSide: isPerSide(ex),
-        durationMinutes: ex.durationMinutes || 0,
-        durationSeconds: ex.durationSeconds || 30,
-        sets: Array(ex.sets || 1).fill(null).map((_, i) => ({
-          setNumber: i + 1,
-          weight: ex.recommendedWeight || 0,
-          reps: ex.useDuration ? 0 : parseRepTarget(ex.reps),
-          completed: false,
-          timestamp: null,
-        })),
-      };
+      initialData[idx] = buildSessionEntry(ex);
     });
     setSessionData(initialData);
 
@@ -186,14 +197,14 @@ export default function FormWorkoutSession({ workout, userId, onExit, previewMod
     }
   };
 
-  const saveProgress = async (exercisesOverride) => {
+  const saveProgress = async (sessionDataOverride, exerciseListOverride, exIdxOverride) => {
     if (!sessionId || previewMode) return;
     try {
       await update(dbRef(db, `workout-history/${userId}/${sessionId}`), {
-        exercises: exercisesOverride || sessionData,
-        currentExIdx,
+        exercises: sessionDataOverride || sessionData,
+        currentExIdx: exIdxOverride ?? currentExIdx,
         elapsedTime,
-        exercisesSnapshot: exercises,
+        exercisesSnapshot: exerciseListOverride || exercises,
         lastUpdated: Date.now(),
       });
     } catch (err) {
@@ -313,7 +324,7 @@ export default function FormWorkoutSession({ workout, userId, onExit, previewMod
     setSessionData(prev => {
       const next = {};
       let newIdx = 0;
-      Object.keys(prev).map(Number).sort().forEach(i => {
+      Object.keys(prev).map(Number).sort((a, b) => a - b).forEach(i => {
         if (i !== exIdx) next[newIdx++] = prev[i];
       });
       return next;
@@ -327,6 +338,87 @@ export default function FormWorkoutSession({ workout, userId, onExit, previewMod
   };
 
 
+  // sessionData is an object keyed by exercise index; these keep it in step with `exercises`.
+  const sessionDataToList = (data) =>
+    Object.keys(data).map(Number).sort((a, b) => a - b).map(i => data[i]);
+  const listToSessionData = (list) =>
+    list.reduce((obj, entry, i) => { obj[i] = entry; return obj; }, {});
+
+  const applyExerciseChange = (nextExercises, nextDataList, nextIdx) => {
+    const nextData = listToSessionData(nextDataList);
+    setExercises(nextExercises);
+    setSessionData(nextData);
+    setPickerMode(null);
+    if (nextIdx !== currentExIdx) navigateTo(nextIdx, nextIdx > currentExIdx ? 'slide-forward' : 'slide-back');
+    saveProgress(nextData, nextExercises, nextIdx);
+  };
+
+  // Swap the current exercise for another, for this session only (the template is untouched).
+  // Sets already checked off stay logged under the original exercise; the pivot takes the rest.
+  const pivotExercise = ({ name, group }) => {
+    const idx = currentExIdx;
+    const old = exercises[idx];
+    const oldData = sessionData[idx];
+    const doneSets = (oldData?.sets || []).filter(s => s.completed);
+    const remaining = (oldData?.sets || []).length - doneSets.length;
+
+    const { videoUrl, notes, id, tempId, addedMidWorkout, ...keep } = old;
+    const pivoted = {
+      ...keep,
+      name,
+      muscleGroup: group || null,
+      perSide: guessPerSide(name),
+      recommendedWeight: 0,
+      swappedFrom: old.swappedFrom || old.name,
+      sets: doneSets.length > 0 ? Math.max(remaining, 1) : (oldData?.sets || []).length || old.sets || 1,
+    };
+    const best = lastWorkoutData[name]?.weight;
+    const pivotedData = buildSessionEntry(pivoted, best > 0 ? best : 0);
+
+    const nextExercises = [...exercises];
+    const dataList = sessionDataToList(sessionData);
+    if (doneSets.length === 0) {
+      nextExercises[idx] = pivoted;
+      dataList[idx] = pivotedData;
+      applyExerciseChange(nextExercises, dataList, idx);
+    } else {
+      nextExercises[idx] = { ...old, sets: doneSets.length };
+      dataList[idx] = { ...oldData, sets: doneSets };
+      nextExercises.splice(idx + 1, 0, pivoted);
+      dataList.splice(idx + 1, 0, pivotedData);
+      applyExerciseChange(nextExercises, dataList, idx + 1);
+    }
+  };
+
+  // Add an extra exercise for today, right after the current one (or after its whole superset).
+  const addExercise = ({ name, group }) => {
+    const current = exercises[currentExIdx];
+    let insertAt = currentExIdx + 1;
+    if (current?.supersetGroupId) {
+      exercises.forEach((ex, i) => {
+        if (ex.supersetGroupId === current.supersetGroupId) insertAt = Math.max(insertAt, i + 1);
+      });
+    }
+    const added = {
+      name,
+      muscleGroup: group || null,
+      section: current?.section || 'work',
+      sets: 3,
+      reps: 10,
+      recommendedWeight: 0,
+      useDuration: false,
+      durationMinutes: 0,
+      durationSeconds: 30,
+      perSide: guessPerSide(name),
+      addedMidWorkout: true,
+    };
+    const best = lastWorkoutData[name]?.weight;
+    const nextExercises = [...exercises];
+    const dataList = sessionDataToList(sessionData);
+    nextExercises.splice(insertAt, 0, added);
+    dataList.splice(insertAt, 0, buildSessionEntry(added, best > 0 ? best : 0));
+    applyExerciseChange(nextExercises, dataList, insertAt);
+  };
 
   const handleCompleteWorkout = async () => {
     if (!previewMode) {
@@ -572,7 +664,7 @@ export default function FormWorkoutSession({ workout, userId, onExit, previewMod
                   {showCogMenu && (
                     <>
                       <div className="fixed inset-0 z-[60]" onClick={() => setShowCogMenu(false)} />
-                      <div className="absolute right-0 top-10 z-[61] bg-white dark:bg-[#1E3328] rounded-2xl shadow-xl border border-gray-200 dark:border-[#C6A45F]/25 py-1.5 w-44 overflow-hidden">
+                      <div className="absolute right-0 top-10 z-[61] bg-white dark:bg-[#1E3328] rounded-2xl shadow-xl border border-gray-200 dark:border-[#C6A45F]/25 py-1.5 w-52 overflow-hidden">
                         <button
                           onClick={() => { addSet(currentExIdx); setShowCogMenu(false); }}
                           className="w-full px-4 py-3 text-sm text-left text-gray-700 dark:text-[#d8e7de] font-medium active:bg-gray-50 dark:active:bg-white/5 flex items-center gap-2.5"
@@ -587,6 +679,19 @@ export default function FormWorkoutSession({ workout, userId, onExit, previewMod
                         </button>
                         <div className="my-1 border-t border-gray-100 dark:border-[#C6A45F]/10" />
                         <button
+                          onClick={() => { setPickerMode('swap'); setShowCogMenu(false); }}
+                          className="w-full px-4 py-3 text-sm text-left text-gray-700 dark:text-[#d8e7de] font-medium active:bg-gray-50 dark:active:bg-white/5 flex items-center gap-2.5"
+                        >
+                          <Triangle className="w-4 h-4 text-emerald-500" /> Pivot exercise
+                        </button>
+                        <button
+                          onClick={() => { setPickerMode('add'); setShowCogMenu(false); }}
+                          className="w-full px-4 py-3 text-sm text-left text-gray-700 dark:text-[#d8e7de] font-medium active:bg-gray-50 dark:active:bg-white/5 flex items-center gap-2.5"
+                        >
+                          <Plus className="w-4 h-4 text-emerald-500" /> Add an exercise
+                        </button>
+                        <div className="my-1 border-t border-gray-100 dark:border-[#C6A45F]/10" />
+                        <button
                           onClick={() => { setRemoveExerciseConfirm(currentExIdx); setShowCogMenu(false); }}
                           className="w-full px-4 py-3 text-sm text-left text-red-500 dark:text-red-400 font-medium active:bg-red-50 dark:active:bg-red-900/10 flex items-center gap-2.5"
                         >
@@ -598,9 +703,24 @@ export default function FormWorkoutSession({ workout, userId, onExit, previewMod
                 </div>
               </div>
 
-              <h2 className="font-bold text-xl text-gray-900 dark:text-[#d8e7de] tracking-tight leading-tight">
-                {exercise.name}
-              </h2>
+              <div className="flex items-start gap-2">
+                <h2 className="font-bold text-xl text-gray-900 dark:text-[#d8e7de] tracking-tight leading-tight flex-1 min-w-0">
+                  {exercise.name}
+                </h2>
+                <button
+                  onClick={() => setPickerMode('swap')}
+                  title="Pivot to a different exercise"
+                  aria-label="Pivot to a different exercise"
+                  className="flex-shrink-0 -mt-1 w-9 h-9 rounded-xl flex items-center justify-center bg-white/70 dark:bg-white/5 border border-emerald-200 dark:border-emerald-800/50 text-emerald-600 dark:text-emerald-400 active:bg-emerald-50 dark:active:bg-emerald-900/20"
+                >
+                  <Triangle className="w-4 h-4" strokeWidth={2.5} />
+                </button>
+              </div>
+              {(exercise.swappedFrom || exercise.addedMidWorkout) && (
+                <p className="text-xs text-emerald-700 dark:text-emerald-400/80 mt-1 font-medium">
+                  {exercise.swappedFrom ? `Δ Pivoted from ${exercise.swappedFrom}` : '+ Added today'}
+                </p>
+              )}
 
               {last && last.weight > 0 && (
                 <div className="mt-1.5">
@@ -751,6 +871,15 @@ export default function FormWorkoutSession({ workout, userId, onExit, previewMod
 
       {videoOpen && exercise && (
         <ExerciseVideoModal name={exercise.name} video={getExerciseVideo(exercise)} onClose={() => setVideoOpen(false)} />
+      )}
+
+      {pickerMode && (
+        <ExercisePickerModal
+          mode={pickerMode}
+          currentExercise={exercise}
+          onPick={pickerMode === 'swap' ? pivotExercise : addExercise}
+          onClose={() => setPickerMode(null)}
+        />
       )}
 
       {removeExerciseConfirm !== null && (
